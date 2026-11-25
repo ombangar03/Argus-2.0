@@ -1,21 +1,29 @@
-import logging
 import asyncio
-from typing import List, Optional, Dict
+import logging
+from typing import Any, Dict, List, Optional, Tuple
+
 from app.connectors.base import BaseConnector
-from app.schemas.connector import ConnectorRequest
 from app.connectors.rss.model import CrawlResult, RSSItem
 from app.connectors.sebi.client import SEBIClient
+from app.connectors.sebi.models import RawListingItem
 from app.connectors.sebi.parser import (
-    parse_listing_page,
-    extract_pdf_url_and_metadata,
-    parse_sebi_date,
     SEBI_BASE_URL,
+    extract_pdf_url_and_metadata,
+    parse_listing_page,
 )
+from app.schemas.connector import ConnectorRequest
 
 logger = logging.getLogger(__name__)
 
-# Category mapping for SEBI Orders: source_type -> (smid, category_name)
-SEBI_ORDER_CATEGORIES: Dict[str, tuple[str, str]] = {
+SEBI_CIRCULARS_DEFAULT_URL = (
+    f"{SEBI_BASE_URL}/sebiweb/home/HomeAction.do?doListing=yes&sid=1&ssid=7&smid=0"
+)
+SEBI_ORDERS_DEFAULT_URL = (
+    f"{SEBI_BASE_URL}/sebiweb/home/HomeAction.do?doListing=yes&sid=2&ssid=9&smid=0"
+)
+
+# Complete category mapping for all 11 SEBI Order categories
+SEBI_ORDER_CATEGORIES: Dict[str, Tuple[str, str]] = {
     "sebi_orders": ("0", "All Enforcement Orders"),
     "sebi_order_sat": ("1", "Orders of SAT"),
     "sebi_order_chairperson": ("2", "Orders of Chairperson/Members"),
@@ -32,37 +40,42 @@ SEBI_ORDER_CATEGORIES: Dict[str, tuple[str, str]] = {
 
 
 class SEBIConnector(BaseConnector):
+    """
+    Connector for scraping SEBI Circulars and all 11 SEBI Order categories.
+    Performs a two-step crawl:
+    1. Scrapes listing page table (table#sample_1).
+    2. Resolves each item's detail page asynchronously to extract canonical PDF URLs.
+    """
+
     def __init__(self, client: Optional[SEBIClient] = None, concurrency: int = 5):
         self.client = client or SEBIClient()
         self.semaphore = asyncio.Semaphore(concurrency)
 
-    def _build_listing_url(self, source_type: str) -> str:
-        if source_type in ("sebi_circular", "sebi_circulars"):
-            return f"{SEBI_BASE_URL}/sebiweb/home/HomeAction.do?doListing=yes&sid=1&ssid=7&smid=0"
-        
-        order_meta = SEBI_ORDER_CATEGORIES.get(source_type)
+    def _build_listing_url(self, request: ConnectorRequest) -> str:
+        if request.source_url:
+            return request.source_url
+
+        if request.source_type in ("sebi_circular", "sebi_circulars"):
+            return SEBI_CIRCULARS_DEFAULT_URL
+
+        order_meta = SEBI_ORDER_CATEGORIES.get(request.source_type)
         if order_meta:
             smid, _ = order_meta
             return f"{SEBI_BASE_URL}/sebiweb/home/HomeAction.do?doListing=yes&sid=2&ssid=9&smid={smid}"
-        
-        # Default fallback to orders
-        return f"{SEBI_BASE_URL}/sebiweb/home/HomeAction.do?doListing=yes&sid=2&ssid=9&smid=0"
 
-    async def _resolve_pdf(self, detail_url: str) -> tuple[Optional[str], dict]:
+        return SEBI_ORDERS_DEFAULT_URL
+
+    async def _resolve_pdf(self, detail_url: str) -> Dict[str, Any]:
         async with self.semaphore:
             try:
-                html = await self.client.get(detail_url)
+                html = await self.client.fetch_html(detail_url)
                 return extract_pdf_url_and_metadata(html, detail_url)
-            except Exception as e:
-                logger.warning(f"Failed to resolve PDF from detail URL {detail_url}: {e}")
-                return None, {"detail_url": detail_url, "error": str(e)}
+            except Exception as exc:
+                logger.warning("Detail page resolution failed for '%s': %s", detail_url, exc)
+                return {"pdf_url": None, "detail_url": detail_url, "error": str(exc)}
 
     async def fetch(self, request: ConnectorRequest) -> CrawlResult:
-        logger.info(f"Fetching SEBI records for request_id={request.request_id}, source_type={request.source_type}")
-        
-        listing_url = self._build_listing_url(request.source_type)
-        
-        # Check if limit is requested in metadata (e.g. for smoke tests)
+        target_url = self._build_listing_url(request)
         limit = None
         if request.metadata and "limit" in request.metadata:
             try:
@@ -70,62 +83,73 @@ class SEBIConnector(BaseConnector):
             except (ValueError, TypeError):
                 limit = None
 
+        logger.info(
+            "Starting SEBI crawl [request_id=%s, type=%s, url=%s, limit=%s]",
+            request.request_id,
+            request.source_type,
+            target_url,
+            limit,
+        )
+
         try:
-            listing_html = await self.client.get(listing_url)
-            raw_items = parse_listing_page(listing_html)
-        except Exception as e:
-            logger.error(f"Failed to fetch or parse SEBI listing page {listing_url}: {e}")
+            listing_html = await self.client.fetch_html(target_url)
+            raw_items: List[RawListingItem] = parse_listing_page(listing_html, target_url)
+        except Exception as exc:
+            logger.error("Failed to fetch/parse SEBI listing page '%s': %s", target_url, exc)
             return CrawlResult(
                 request_id=request.request_id,
                 source=request.source,
                 source_type=request.source_type,
                 items=[],
-                status="FAILED",
-                error_message=str(e),
-                item_count=0
+                status="failed",
+                error_message=f"Listing page crawl failed: {exc}",
+                item_count=0,
             )
 
         if limit and limit > 0:
             raw_items = raw_items[:limit]
 
-        # Resolve detail pages in parallel
+        # Resolve detail pages concurrently
         tasks = [self._resolve_pdf(item.detail_url) for item in raw_items]
-        resolved_results = await asyncio.gather(*tasks)
+        resolved_details = await asyncio.gather(*tasks)
 
         items: List[RSSItem] = []
-        for raw_item, (pdf_url, meta) in zip(raw_items, resolved_results):
-            # Fall back to detail_url if no PDF could be extracted
+        for raw_item, detail_meta in zip(raw_items, resolved_details):
+            pdf_url = detail_meta.get("pdf_url")
             final_link = pdf_url if pdf_url else raw_item.detail_url
-            pub_date = parse_sebi_date(raw_item.date_str)
-            
+
             merged_meta = (request.metadata or {}).copy()
-            merged_meta.update(meta)
+            merged_meta.update(detail_meta)
             merged_meta["raw_date"] = raw_item.date_str
-            if pdf_url:
-                merged_meta["pdf_url"] = pdf_url
 
             order_info = SEBI_ORDER_CATEGORIES.get(request.source_type)
             if order_info:
                 merged_meta["category_name"] = order_info[1]
 
-            item = RSSItem(
+            rss_item = RSSItem(
                 request_id=request.request_id,
                 source=request.source,
-                source_type=request.source_type,
+                source_type=request.source_type or "sebi_circulars",
                 title=raw_item.title,
                 link=final_link,
-                published_at=pub_date,
-                metadata=merged_meta
+                description=raw_item.title,
+                subject=raw_item.title,
+                published_at=raw_item.published_at,
+                metadata=merged_meta,
             )
-            items.append(item)
+            items.append(rss_item)
 
-        logger.info(f"Successfully processed {len(items)} items for request_id={request.request_id}")
+        logger.info(
+            "SEBI crawl completed [request_id=%s, items_extracted=%d]",
+            request.request_id,
+            len(items),
+        )
+
         return CrawlResult(
             request_id=request.request_id,
             source=request.source,
             source_type=request.source_type,
+            status="success",
+            item_count=len(items),
             items=items,
-            status="SUCCESS",
-            error_message=None,
-            item_count=len(items)
         )

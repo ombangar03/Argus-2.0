@@ -52,6 +52,10 @@ This document is the **definitive, step-by-step master guide** for the entire Ar
    - [NSE HTTP Client: `app/connectors/nse/rss.py`](#connector-file-15-appconnectorsnsersspy)
    - [NSE Connector: `app/connectors/nse/connector.py`](#connector-file-16-appconnectorsnseconnectorpy)
    - [NSE Circulars API Client: `app/connectors/nse/circulars.py`](#connector-file-17-appconnectorsnsecircularspy)
+   - [SEBI Models: `app/connectors/sebi/models.py`](#connector-file-18-appconnectorssebimodelspy)
+   - [SEBI HTML & PDF Parser: `app/connectors/sebi/parser.py`](#connector-file-19-appconnectorssebiparserpy)
+   - [SEBI HTTP Client: `app/connectors/sebi/client.py`](#connector-file-20-appconnectorssebiclientpy)
+   - [SEBI Connector: `app/connectors/sebi/connector.py`](#connector-file-21-appconnectorssebiconnectorpy)
 6. [End-to-End Pipeline: How to Run the Full System](#6-end-to-end-pipeline-how-to-run-the-full-system)
 7. [Bugs Encountered & Fixes Applied](#7-bugs-encountered--fixes-applied)
 8. [Current Roadmap & Project Progress](#8-current-roadmap--project-progress)
@@ -242,13 +246,19 @@ argus-connector/
 │   │   │   ├── connector.py  # RSSConnector implementing BaseConnector
 │   │   │   ├── model.py      # RSSItem & CrawlResult Pydantic models with SHA-256 fingerprinting
 │   │   │   └── parser.py     # Async HTTP fetcher + feedparser article extractor
-│   │   └── nse/
-│   │       ├── __init__.py   # NSE package init
-│   │       ├── models.py     # NSEAnnouncement & NSECirculars Pydantic models
-│   │       ├── parser.py     # ElementTree XML parser (subject marker & datetime parsing)
-│   │       ├── rss.py        # Async HTTP client fetching NSE online announcements feed
-│   │       ├── circulars.py  # Async HTTP client fetching NSE circulars JSON API
-│   │       └── connector.py  # NSEConnector implementing BaseConnector (announcements & circulars)
+│   │   ├── nse/
+│   │   │   ├── __init__.py   # NSE package init
+│   │   │   ├── models.py     # NSEAnnouncement & NSECirculars Pydantic models
+│   │   │   ├── parser.py     # ElementTree XML parser (subject marker & datetime parsing)
+│   │   │   ├── rss.py        # Async HTTP client fetching NSE online announcements feed
+│   │   │   ├── circulars.py  # Async HTTP client fetching NSE circulars JSON API
+│   │   │   └── connector.py  # NSEConnector implementing BaseConnector (announcements & circulars)
+│   │   └── sebi/
+│   │       ├── __init__.py   # SEBI package init (exports SEBIConnector)
+│   │       ├── models.py     # RawListingItem, SEBICircular & SEBIOrder Pydantic models
+│   │       ├── parser.py     # BeautifulSoup table#sample_1 & iframe PDF extractor
+│   │       ├── client.py     # SEBIClient async httpx wrapper with certifi TLS verification
+│   │       └── connector.py  # SEBIConnector implementing BaseConnector (circulars & orders)
 │   ├── test/
 │   │   ├── test_bing_connector.py # Verification test for RSSConnector with Bing query
 │   │   ├── test_bing_parser.py    # Verification test for fetch_and_parse_rss with Bing
@@ -262,6 +272,8 @@ argus-connector/
 │   │   ├── test_nse_worker.py     # Verification test for end-to-end NSE worker flow
 │   │   ├── test_redis_group.py    # Redis consumer group creation verification
 │   │   ├── test_registry.py       # Connector registry lookup test
+│   │   ├── test_sebi_connector.py # Registry & async fetch tests for SEBIConnector
+│   │   ├── test_sebi_parser.py    # Unit tests for SEBI HTML listing & iframe PDF parser
 │   │   └── test_xpending.py       # Verification test inspecting Redis Stream Pending Entries List (PEL)
 │   └── workers/
 │       └── connector_worker.py # Continuous consumer loop with XREADGROUP and XAUTOCLAIM stale PEL recovery
@@ -1317,6 +1329,37 @@ class NSEConnector(BaseConnector):
 
 ---
 
+### Connector File 18: `app/connectors/sebi/models.py`
+**Purpose:** Pydantic domain models for SEBI listing rows, circulars, and orders.
+
+- **`RawListingItem`**: Intermediate row parsed from `table#sample_1` (`date_str`, `title`, `detail_url`, `published_at`).
+- **`SEBICircular` & `SEBIOrder`**: Structured domain models carrying `detail_url`, `pdf_url`, `circular_number` / `order_number`, `department` / `authority`, and `metadata`.
+
+---
+
+### Connector File 19: `app/connectors/sebi/parser.py`
+**Purpose:** Pure BeautifulSoup + regex HTML parser for SEBI listing and detail pages.
+
+- **`parse_listing_page(html, base_url)`**: Parses `table#sample_1`, resolves relative `.html` detail links via `urljoin`, and converts SEBI dates (`%b %d, %Y` / `%d-%b-%Y`) to UTC datetimes.
+- **`extract_pdf_url_and_metadata(detail_html, detail_page_url)`**: Extracts the embedded PDF URL from `<iframe src="...?file=...">` using `urllib.parse.urlsplit` / `parse_qs`, falls back to `<embed>`/`<object>`/`<a href="...pdf">`, validates via `is_valid_pdf_url()`, and extracts `circular_number` (`SEBI/...`) or `order_number` (`WTM|CO|ORDER...`).
+
+---
+
+### Connector File 20: `app/connectors/sebi/client.py`
+**Purpose:** Async HTTP client for `www.sebi.gov.in`.
+
+- **`SEBIClient`**: Async context manager wrapping `httpx.AsyncClient` with `verify=certifi.where()` (required for SEBI's TLS 1.3 Sectigo certificate chain on Windows), `follow_redirects=True`, `timeout=25.0`, and standard Chrome browser headers.
+
+---
+
+### Connector File 21: `app/connectors/sebi/connector.py`
+**Purpose:** Implements `BaseConnector` for `"sebi_circulars"` and `"sebi_orders"` (registered in `app/connectors/registry.py`).
+
+- **Two-Step Crawl (`_crawl_sebi`)**: Fetches Page 1 via GET (`smid=0` for active listings; avoids POST pagination which triggers HTTP 530), applies optional `request.metadata.get("limit")`, and resolves each item's detail page to its direct PDF URL.
+- **Fault Isolation**: Listing-page failures return `CrawlResult(status="failed")`. Individual detail-page failures record `detail_fetch_error` in `item.metadata` and fall back to `detail_url` so other items in the batch are preserved.
+
+---
+
 ## 6. End-to-End Pipeline: How to Run the Full System
 
 ### Step 1: Start Orchestrator (Port 8000)
@@ -1477,7 +1520,12 @@ python -m scripts.add_rss_request
                 reads news_queries, dedup-checks, creates pending rss_requests)
 ──────────────────────────────────────────────────────────────────────────────────────────
 [ ] Phase 11: BSE Corporate Announcements Connector
-[ ] Phase 12: SEBI Orders & Circulars Connector (HTML scraper + PDF link extractor)
+[~] Phase 12: SEBI Orders & Circulars Connector (HTML scraper + PDF link extractor)
+              - argus-connector/app/connectors/sebi/ (models, parser, client, connector)
+              - argus-connector/app/connectors/registry.py (registered "sebi_circulars" & "sebi_orders")
+              - argus-connector/requirements.txt (added certifi & beautifulsoup4)
+              - argus-connector/app/test/ (test_sebi_parser & test_sebi_connector)
+              - PENDING: Orchestrator seeding/scheduling & end-to-end SEBI verification
 [ ] Phase 13: SAT (Securities Appellate Tribunal) Orders Connector
 [ ] Phase 14: Stocktwits Social Feed Connector (REST API + JSON)
 [ ] Phase 16: REST API Endpoint (POST /api/feeds) to manage requests via HTTP

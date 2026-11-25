@@ -1,0 +1,26 @@
+# Web Framework & Server
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+
+# Settings & Data Validation
+pydantic>=2.0.0
+pydantic-settings>=2.10.0
+python-dotenv>=1.0.0
+
+# Broker & Storage Platform
+redis>=6.0.0
+minio>=7.2.0
+
+# HTTP Client (Download Service)
+httpx>=0.28.0
+
+# PDF Text Extraction
+pypdf>=5.0.0
+
+# OCR & Image Processing (For Scanned PDFs / Images)
+pillow>=10.0.0
+pytesseract>=0.3.10
+
+# Testing (Optional)
+pytest>=8.0.0
+pytest-asyncio>=0.23.0

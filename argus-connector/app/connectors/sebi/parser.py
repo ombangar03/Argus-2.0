@@ -1,9 +1,14 @@
+from datetime import datetime, timezone
+import logging
 import re
-from datetime import datetime
-from typing import List, Optional, Tuple, Dict, Any
-from urllib.parse import urlparse, parse_qs, urljoin
+from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urljoin, urlsplit
+
 from bs4 import BeautifulSoup
+
 from app.connectors.sebi.models import RawListingItem
+
+logger = logging.getLogger(__name__)
 
 SEBI_BASE_URL = "https://www.sebi.gov.in"
 
@@ -14,124 +19,198 @@ MONTH_MAP = {
 
 
 def parse_sebi_date(date_str: str) -> Optional[datetime]:
+    """Parse dates commonly found on SEBI pages into timezone-aware UTC datetime."""
     if not date_str:
         return None
-    cleaned = date_str.strip()
-    # Format e.g. "Nov 17, 2026" or "Nov 17 2026"
-    m = re.match(r"([A-Za-z]{3})\s+(\d{1,2}),?\s+(\d{4})", cleaned)
+
+    clean_str = re.sub(r"\s+", " ", date_str).strip()
+    formats = [
+        "%b %d, %Y",       # e.g., 'Nov 17, 2026'
+        "%B %d, %Y",       # e.g., 'November 17, 2026'
+        "%d-%m-%Y",        # e.g., '17-11-2026'
+        "%d/%m/%Y",        # e.g., '17/11/2026'
+        "%Y-%m-%d",        # e.g., '2026-11-17'
+        "%b %d %Y",        # e.g., 'Nov 17 2026'
+    ]
+
+    for fmt in formats:
+        try:
+            return datetime.strptime(clean_str, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+
+    # Regex fallback
+    m = re.match(r"([A-Za-z]{3})\s+(\d{1,2}),?\s+(\d{4})", clean_str)
     if m:
         month_str, day_str, year_str = m.groups()
         month = MONTH_MAP.get(month_str.lower())
         if month:
-            return datetime(int(year_str), month, int(day_str))
-    
-    # Format e.g. "17-11-2026" or "17/11/2026"
-    m2 = re.match(r"(\d{1,2})[-/](\d{1,2})[-/](\d{4})", cleaned)
-    if m2:
-        day_str, month_str, year_str = m2.groups()
-        return datetime(int(year_str), int(month_str), int(day_str))
-    
+            return datetime(int(year_str), month, int(day_str), tzinfo=timezone.utc)
+
+    logger.warning("Could not parse SEBI date string: '%s'", date_str)
     return None
 
 
-def is_valid_pdf_url(url: str) -> bool:
-    if not url:
+def is_valid_pdf_url(url: Optional[str]) -> bool:
+    """Validate that a string is a non-empty HTTP/HTTPS URL resolving to a PDF document."""
+    if not url or not isinstance(url, str):
         return False
-    parsed = urlparse(url)
-    if not (parsed.scheme in ("http", "https") and parsed.netloc):
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return False
+        path_lower = parts.path.lower()
+        query_lower = parts.query.lower()
+        return path_lower.endswith(".pdf") or ".pdf" in path_lower or ".pdf" in query_lower
+    except Exception:
         return False
-    # Check if path ends with .pdf or has .pdf before query params
-    path_lower = parsed.path.lower()
-    return path_lower.endswith(".pdf") or ".pdf" in path_lower
 
 
-def parse_listing_page(html_content: str) -> List[RawListingItem]:
-    if not html_content or not html_content.strip():
-        raise ValueError("Empty HTML content received")
-    
-    soup = BeautifulSoup(html_content, "html.parser")
+def parse_listing_page(html: str, base_url: str = SEBI_BASE_URL) -> List[RawListingItem]:
+    """
+    Parses table#sample_1 from SEBI listing pages (Circulars or Orders).
+    Returns a list of RawListingItem objects with resolved detail URLs.
+
+    Raises:
+        ValueError: If table#sample_1 is missing or HTML is empty.
+    """
+    if not html or not html.strip():
+        raise ValueError("Listing HTML content is empty")
+
+    soup = BeautifulSoup(html, "html.parser")
     table = soup.find("table", id="sample_1")
     if not table:
         table = soup.find("table")
-    
+
     if not table:
-        raise ValueError("No table found in SEBI listing HTML")
-    
+        raise ValueError("Could not find required listing table with id 'sample_1'")
+
     items: List[RawListingItem] = []
-    tbody = table.find("tbody")
-    rows = tbody.find_all("tr") if tbody else table.find_all("tr")
-    
+    rows = table.find_all("tr")
+
     for row in rows:
-        cells = row.find_all("td")
-        if len(cells) < 2:
+        tds = row.find_all("td")
+        if len(tds) < 2:
             continue
-        
-        date_str = cells[0].get_text(strip=True)
-        title_cell = cells[1]
-        link_tag = title_cell.find("a")
-        
-        if not link_tag:
+
+        date_str = tds[0].get_text(strip=True)
+        a_tag = tds[1].find("a")
+        if not a_tag or not a_tag.get("href"):
             continue
-        
-        title = link_tag.get_text(strip=True)
-        href = link_tag.get("href", "").strip()
-        
-        if not href:
+
+        raw_href = a_tag["href"].strip()
+        if not raw_href or raw_href.startswith("javascript:"):
             continue
-        
-        detail_url = urljoin(SEBI_BASE_URL, href)
-        items.append(RawListingItem(date_str=date_str, title=title, detail_url=detail_url))
-    
+
+        title = a_tag.get_text(strip=True) or a_tag.get("title", "").strip()
+        detail_url = urljoin(base_url, raw_href)
+        published_at = parse_sebi_date(date_str)
+
+        items.append(
+            RawListingItem(
+                date_str=date_str,
+                title=title,
+                detail_url=detail_url,
+                published_at=published_at,
+            )
+        )
+
     return items
 
 
-def extract_pdf_url_and_metadata(detail_html: str, detail_url: str) -> Tuple[Optional[str], Dict[str, Any]]:
+def extract_pdf_url_and_metadata(detail_html: str, detail_page_url: str) -> Dict[str, Any]:
+    """
+    Parses a SEBI detail page HTML to locate the embedded PDF URL and metadata.
+
+    Looks for:
+    1. <iframe> with src pointing to PDF viewer and 'file=' parameter.
+    2. Direct <embed> or <object> tags.
+    3. Direct <a href="...pdf"> anchor links.
+    4. Circular number, order number, or issuing department text.
+
+    Returns:
+        dict: {
+            "pdf_url": str | None,
+            "circular_number": str | None,
+            "order_number": str | None,
+            "department": str | None,
+            "detail_url": str,
+        }
+    """
+    result: Dict[str, Any] = {
+        "pdf_url": None,
+        "circular_number": None,
+        "order_number": None,
+        "department": None,
+        "detail_url": detail_page_url,
+    }
+
     if not detail_html or not detail_html.strip():
-        return None, {}
-    
+        return result
+
     soup = BeautifulSoup(detail_html, "html.parser")
-    metadata: Dict[str, Any] = {"detail_url": detail_url}
-    
-    # 1. Search iframes
+
+    # 1. Search for <iframe>
+    pdf_candidate: Optional[str] = None
     for iframe in soup.find_all("iframe"):
-        src = iframe.get("src", "").strip()
-        if not src:
-            continue
-        
-        # Pattern 1: iframe src is https://www.sebi.gov.in/web/?file=https://...pdf
-        parsed_src = urlparse(src)
-        query_params = parse_qs(parsed_src.query)
-        if "file" in query_params and query_params["file"]:
-            file_param = query_params["file"][0]
-            candidate_pdf = urljoin(SEBI_BASE_URL, file_param)
-            if is_valid_pdf_url(candidate_pdf):
-                return candidate_pdf, metadata
-        
-        # Pattern 2: iframe src points directly to .pdf
-        candidate_direct = urljoin(SEBI_BASE_URL, src)
-        if is_valid_pdf_url(candidate_direct):
-            return candidate_direct, metadata
-    
-    # 2. Search embed / object tags
-    for tag in soup.find_all(["embed", "object"]):
-        src = tag.get("src", "") or tag.get("data", "")
-        if src:
-            candidate = urljoin(SEBI_BASE_URL, src)
+        if iframe.get("src"):
+            raw_src = iframe["src"].strip()
+            iframe_resolved = urljoin(detail_page_url, raw_src)
+
+            # Check for query param ?file=...
+            parts = urlsplit(iframe_resolved)
+            qs = parse_qs(parts.query)
+
+            if "file" in qs and qs["file"]:
+                file_param = qs["file"][0].strip()
+                candidate = urljoin(iframe_resolved, file_param)
+                if is_valid_pdf_url(candidate):
+                    pdf_candidate = candidate
+                    break
+            elif is_valid_pdf_url(iframe_resolved):
+                pdf_candidate = iframe_resolved
+                break
+
+    # 2. Fallback: Search for <embed> or <object>
+    if not pdf_candidate:
+        for tag in soup.find_all(["embed", "object"]):
+            src = tag.get("src") or tag.get("data")
+            if src:
+                candidate = urljoin(detail_page_url, src.strip())
+                if is_valid_pdf_url(candidate):
+                    pdf_candidate = candidate
+                    break
+
+    # 3. Fallback: Search for anchor tags with .pdf href
+    if not pdf_candidate:
+        for a in soup.find_all("a", href=True):
+            href = a["href"].strip()
+            candidate = urljoin(detail_page_url, href)
             if is_valid_pdf_url(candidate):
-                return candidate, metadata
-    
-    # 3. Anchor fallback: <a href="...pdf">
-    for a in soup.find_all("a", href=True):
-        href = a.get("href", "").strip()
-        candidate = urljoin(SEBI_BASE_URL, href)
-        if is_valid_pdf_url(candidate):
-            return candidate, metadata
-    
-    # 4. Regex fallback in page text/scripts
-    match = re.search(r'https?://[^\s"\'<>]+?\.pdf', detail_html, re.I)
-    if match:
-        candidate = match.group(0)
-        if is_valid_pdf_url(candidate):
-            return candidate, metadata
-    
-    return None, metadata
+                pdf_candidate = candidate
+                break
+
+    # 4. Fallback: Regex scan in page text/scripts
+    if not pdf_candidate:
+        match = re.search(r'https?://[^\s"\'<>]+?\.pdf', detail_html, re.I)
+        if match:
+            candidate = match.group(0)
+            if is_valid_pdf_url(candidate):
+                pdf_candidate = candidate
+
+    # Validate candidate
+    if pdf_candidate and is_valid_pdf_url(pdf_candidate):
+        result["pdf_url"] = pdf_candidate
+
+    # Extract circular number or order number from page text
+    text_content = soup.get_text()
+
+    cir_match = re.search(r"\b(SEBI/[A-Z0-9_\-\/]+)\b", text_content)
+    if cir_match:
+        result["circular_number"] = cir_match.group(1).strip()
+
+    ord_match = re.search(r"\b((?:WTM|CO|ORDER)[A-Z0-9_\-\/]+)\b", text_content)
+    if ord_match:
+        result["order_number"] = ord_match.group(1).strip()
+
+    return result
