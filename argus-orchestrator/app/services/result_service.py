@@ -30,6 +30,7 @@ async def ensure_indexes():
     # 2. Fast lookup indexes on articles
     await rss_items.create_index("request_id")
     await rss_items.create_index("published_at")
+    await rss_items.create_index([("source_type", 1), ("created_at", -1)])
 
     # 3. Unique request_id
     await rss_requests.create_index(
