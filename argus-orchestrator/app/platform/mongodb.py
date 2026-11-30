@@ -23,6 +23,7 @@ database = mongo_client[
 news_queries = database["news_queries"]
 rss_requests = database["rss_requests"]
 rss_items = database["rss_items"]
+report_logs = database["report_logs"]
 
 
 async def check_mongodb():
