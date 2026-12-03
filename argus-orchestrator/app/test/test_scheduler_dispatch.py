@@ -130,6 +130,38 @@ class TestSchedulerDispatch(unittest.IsolatedAsyncioTestCase):
 
         print("PASS: Redis due time advances after request creation")
 
+    async def test_due_sebi_unit_passes_source_and_url(self):
+        sebi_url = "https://www.sebi.gov.in/sebiweb/home/HomeAction.do?doListing=yes&sid=1&ssid=7&smid=0"
+        self.redis.hgetall.return_value = {
+            "term": "SEBI Circulars",
+            "platform": "sebi",
+            "priority": "high",
+            "org_id": "argus-default",
+            "search_options": f'{{"source_type": "sebi_circulars", "url": "{sebi_url}", "limit": 5}}',
+            "cadence_seconds": "3600",
+            "enabled": "true",
+        }
+
+        result = await scheduler_service.dispatch_due_unit(
+            unit_id="sebi-circulars-default",
+            platform="sebi",
+            priority="high",
+            now=self.now,
+        )
+
+        self.assertIsNotNone(result)
+        self.create_request.assert_awaited_once_with(
+            unit_id="sebi-circulars-default",
+            term="SEBI Circulars",
+            scheduled_for=1900.0,
+            priority="high",
+            org_id="argus-default",
+            search_options={"source_type": "sebi_circulars", "url": sebi_url, "limit": 5},
+            source="sebi",
+            source_type="sebi_circulars",
+            source_url=sebi_url,
+        )
+
     async def test_changed_due_score_returns_none_and_logs(self):
         self.redis.eval.return_value = 0
 

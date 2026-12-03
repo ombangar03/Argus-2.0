@@ -90,6 +90,37 @@ class TestScheduledRequestService(unittest.IsolatedAsyncioTestCase):
                     priority="NORMAL",
                 )
 
+    async def test_creates_custom_sebi_scheduled_request(self):
+        with patch(
+            "app.services.scheduled_request_service.rss_requests"
+        ) as mock_collection:
+            mock_collection.insert_one = AsyncMock()
+
+            sebi_url = "https://www.sebi.gov.in/sebiweb/home/HomeAction.do?doListing=yes&sid=1&ssid=7&smid=0"
+            result = await create_scheduled_rss_request(
+                unit_id="sebi-circulars-default",
+                term="SEBI Circulars",
+                scheduled_for=1791800000.0,
+                priority="high",
+                org_id="argus-default",
+                search_options={
+                    "source_type": "sebi_circulars",
+                    "url": sebi_url,
+                    "limit": 10,
+                },
+                source="sebi",
+                source_type="sebi_circulars",
+                source_url=sebi_url,
+            )
+
+            self.assertTrue(result["created"])
+            request_doc = mock_collection.insert_one.await_args.args[0]
+            self.assertEqual(request_doc["source"], "sebi")
+            self.assertEqual(request_doc["source_type"], "sebi_circulars")
+            self.assertEqual(request_doc["url"], sebi_url)
+            self.assertEqual(request_doc["priority"], "HIGH")
+            self.assertEqual(request_doc["metadata"]["limit"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2219,3 +2219,111 @@ During architectural review of the repository and execution traces, eight specif
    - **Issue**: Orchestrator scheduler publishes to `queue:connector:{platform}:{priority}`. Connector worker consumes strictly from `settings.connector_stream` (`queue:connector:rss`).
    - **Consequence**: Connector will never pick up scheduled tasks dispatched to prioritized queues.
    - **Resolution Required**: Parameterize `ConnectorWorker` to subscribe to multi-stream queues or configure a unified stream routing contract across services.
+
+
+---
+
+## 10. SEBI Integration, Generalized Scheduler & Emailer Blueprint (Updated Dec 2026)
+
+### 10.1 Summary of Changes Implemented
+
+#### A. `argus-connector` (SEBI Circulars & All 11 Order Categories)
+1. **`app/connectors/sebi/`** (New Package):
+   - `models.py`: Pydantic schemas `RawListingItem`, `SEBICircular`, `SEBIOrder`.
+   - `client.py`: Async `SEBIClient` using `certifi` CA bundle and Chrome-like headers, supporting both `async with SEBIClient()` context management and direct `fetch_html()` / `get()` / `post()` calls.
+   - `parser.py`: Parses `table#sample_1` on SEBI listing pages (`parse_listing_page`), resolves detail-page PDFs from `<iframe>` `?file=` parameters / `<embed>` / `<object>` / anchor fallbacks (`extract_pdf_url_and_metadata`), extracts circular/order numbers, and parses SEBI date formats into UTC `datetime` (`parse_sebi_date`).
+   - `connector.py`: `SEBIConnector(BaseConnector)` maps `sebi_circulars`/`sebi_circular` and all 11 Enforcement Order categories (`SEBI_ORDER_CATEGORIES` via `smid` parameters), fetches detail pages concurrently bounded by `asyncio.Semaphore(5)`, and emits `CrawlResult` containing `RSSItem` objects where `link` is the canonical PDF URL (so `item_hash = SHA256(link.strip().lower())` is stable).
+2. **`app/connectors/registry.py`**:
+   - Registered `"sebi_circular"`, `"sebi_circulars"`, `"sebi_orders"`, and all 11 specific order keys (`sebi_order_sat`, `sebi_order_chairperson`, `sebi_order_settlement_board`, `sebi_order_settlement_court`, `sebi_order_rti`, `sebi_order_corporatisation`, `sebi_order_ao`, `sebi_order_courts`, `sebi_order_special_courts`, `sebi_order_ed_cgm`, `sebi_order_reg30a`).
+3. **`app/test/test_sebi_parser.py` & `app/test/test_sebi_connector.py`**:
+   - Verified with 16 sync unit tests, 2 async mock tests, and live smoke tests against `sebi.gov.in`.
+
+#### B. `argus-orchestrator` (Generalized Scheduling & SEBI Ingestion)
+1. **`app/services/scheduled_request_service.py`**:
+   - Generalized `create_scheduled_rss_request()` to accept optional `source`, `source_type`, and `source_url` (defaulting to `"bing"` / `"rss"` / `build_bing_rss_url(term)` for backward compatibility).
+   - Passes `limit`, `from_date`, and `to_date` from `search_options` into `request_doc["metadata"]` so connectors receive them cleanly.
+2. **`app/services/scheduler_service.py`**:
+   - Updated `dispatch_due_unit()` so that non-RSS/Bing platforms (e.g., `sebi`, `nse`) or units with `source_type`/`url` in `search_options` forward `source=platform`, `source_type`, and `source_url` to `create_scheduled_rss_request()`.
+   - Resolves previous Defect #1/#2/#8: `SchedulerWorker` now syncs `scheduled_units` from MongoDB to Redis ZSETs, creates durable `rss_requests` in MongoDB, and lets `RequestWorker` publish them onto `queue:connector:rss`.
+3. **`app/platform/mongodb.py` & `app/services/result_service.py`**:
+   - Added `report_logs = database["report_logs"]` collection handle for tracking email report deliveries.
+   - Added compound index `[("source_type", 1), ("created_at", -1)]` on `rss_items` for fast time-windowed report queries.
+4. **`scripts/seed_sebi_requests.py` & `scripts/seed_sebi_units.py`**:
+   - `seed_sebi_requests.py`: One-off CLI script to insert pending `sebi_circulars` and `sebi_orders` requests into `rss_requests`.
+   - `seed_sebi_units.py`: Upserts recurring `scheduled_units` in MongoDB for `sebi_circulars`, `sebi_orders`, and optionally (`--all-orders`) all 11 SEBI order categories.
+5. **Unit Tests**:
+   - Added `test_creates_custom_sebi_scheduled_request` in `app/test/test_scheduled_request_service.py` and `test_due_sebi_unit_passes_source_and_url` in `app/test/test_scheduler_dispatch.py`.
+
+---
+
+### 10.2 How Everything Works: Overall & Orchestrator Flow
+
+#### Overall End-to-End Argus 2.0 Flow
+```text
+[1] Trigger (seed_sebi_requests.py OR SchedulerWorker reading scheduled_units)
+       │
+       ▼  Inserts { status: "pending", source: "sebi", source_type: "sebi_circulars", url: "..." }
+[2] MongoDB: rss_requests
+       │
+       ▼  RequestWorker polls every 2s -> dispatch_request() atomically sets status: "processing"
+       │  and Lua-XADDs once (idempotent) to Redis Stream: queue:connector:rss
+[3] Redis Stream: queue:connector:rss  (Consumer Group: rss_connectors)
+       │
+       ▼  ConnectorWorker (argus-connector) reads task -> get_connector(source_type) -> SEBIConnector.fetch()
+       │  1) Fetches SEBI listing table (table#sample_1)
+       │  2) Concurrently resolves each detail page to extract canonical PDF URL
+       │  3) Builds CrawlResult(items=[RSSItem(link=pdf_url, item_hash=SHA256(pdf_url), ...)])
+[4] Redis Stream: connector:rss:results  (Consumer Group: orchestrator-results)
+       │
+       ▼  ResultWorker (argus-orchestrator) reads result -> process_crawl_result()
+       │  1) Bulk upserts RSSItems into MongoDB rss_items using $setOnInsert on unique item_hash
+       │  2) Updates rss_requests status -> "completed" (with items_count & new_items_count)
+[5] MongoDB: rss_items  (Single Source of Truth — ready for Preprocessing & Email Reports)
+```
+
+#### Orchestrator Internal Flow (3 Concurrent Background Workers in `app/main.py`)
+1. **`SchedulerWorker`** (`app/workers/scheduler_worker.py`):
+   - Every `dispatch_tick_seconds` (5s):
+     - `sync_scheduled_units_from_mongodb()`: Reads `scheduled_units` (`enabled: true`) from MongoDB and registers/updates Redis ZSET `schedule:due:{platform}:{priority}` + Redis Hash `unit:{unit_id}`.
+     - `dispatch_due_units_once()`: Queries `ZRANGEBYSCORE` for due `unit_id`s (`score <= now`), creates a deterministic durable doc in `rss_requests` (`scheduled:{unit_id}:{ts}`), and atomically advances the ZSET score via Lua (`_ADVANCE_DUE_TIME_SCRIPT`).
+2. **`RequestWorker`** (`app/workers/request_worker.py`):
+   - Polls `rss_requests` for `status: "pending"`.
+   - Atomically claims one doc (`status -> "processing"`), validates `ConnectorRequest`, and runs `_IDEMPOTENT_XADD_SCRIPT` on Redis to publish to `queue:connector:rss` exactly once per `request_id`.
+3. **`ResultWorker`** (`app/workers/result_worker.py`):
+   - Runs two loops concurrently:
+     - **New Messages Loop** (`XREADGROUP` on `connector:rss:results`): parses `CrawlResult`, calls `process_crawl_result()` (bulk upsert to `rss_items` + mark `rss_requests` completed/failed), and `XACK`s the message.
+     - **Recovery Loop** (`XAUTOCLAIM`): reclaims idle unacknowledged messages after `result_claim_idle_ms` (30s) so crashed deliveries are never lost.
+
+---
+
+### 10.3 How to Build the Emailer Service (With File Attachments)
+
+To send scheduled regulatory digests (NSE + SEBI Circulars + SEBI Orders) with attached Excel/CSV/HTML files and zero duplicate sends:
+
+1. **Dependencies (`argus-orchestrator/requirements.txt`)**:
+   - Add `openpyxl>=3.1.0` (for multi-tab `.xlsx` generation) and `jinja2>=3.1.0` (for clean HTML email bodies). Python's built-in `smtplib` + `email.message.EmailMessage` handles SMTP + file attachments with zero extra mail SDKs.
+2. **Configuration (`app/core/config.py` & `.env`)**:
+   - Add `smtp_host`, `smtp_port` (587 for STARTTLS), `smtp_user`, `smtp_password`, `email_from`, and `email_recipients` (comma-separated).
+3. **Report Query & File Builder (`app/services/report_generator_service.py`)**:
+   - Query `rss_items` using the new `(source_type, created_at)` index for the target time window (e.g., last 24 hours).
+   - Group rows by `source_type` (`nse_announcements`, `nse_circular`, `sebi_circulars`, `sebi_orders`, etc.).
+   - Write an Excel workbook into an in-memory `io.BytesIO()` buffer (using `openpyxl.Workbook`) with one tab per source/category (columns: Date, Source Type, Title, Link/PDF URL, Circular/Order No).
+   - Render a concise HTML summary table showing item counts + top links.
+4. **Email Sender with Attachment (`app/services/email_service.py`)**:
+   - Construct `email.message.EmailMessage()`, set `Subject`, `From`, `To`, `set_content(...)` + `add_alternative(html_body, subtype="html")`.
+   - Attach the Excel buffer using:
+     ```python
+     msg.add_attachment(
+         xlsx_bytes,
+         maintype="application",
+         subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+         filename=f"argus_report_{report_date}.xlsx",
+     )
+     ```
+   - Send via `asyncio.to_thread(smtp_send_sync, msg)` so blocking SMTP I/O never stalls the FastAPI event loop.
+5. **Duplicate-Send Prevention & Delivery Audit (`report_logs` collection)**:
+   - `app/platform/mongodb.py` already exposes `report_logs = database["report_logs"]`.
+   - Create a unique index on `("report_key", 1)` (e.g., `f"{unit_id}:{report_date}"`).
+   - Before sending, insert `{ "report_key": key, "status": "sending", "created_at": now }`. If `DuplicateKeyError` is raised, skip sending (already sent or in progress). On success, update `status: "sent"`; on failure, update `status: "failed"` with `error_message` (or allow controlled retries).
+6. **Scheduling**:
+   - Either run a lightweight `EmailReportWorker` in `app/main.py` checking `daily_times` (e.g., `08:30 IST`), or reuse `SchedulerWorker` with `platform="email_report"` pushing a job onto `queue:email:reports`.

@@ -420,14 +420,24 @@ async def dispatch_due_unit(
         )
 
     # Step A: create the durable request first.
-    request = await create_scheduled_rss_request(
-        unit_id=unit_id,
-        term=term,
-        scheduled_for=scheduled_for,
-        priority=stored_priority,
-        org_id=metadata.get("org_id", ""),
-        search_options=search_options,
-    )
+    request_kwargs: dict[str: Any] = {
+        "unit_id": unit_id,
+        "term": term,
+        "scheduled_for": scheduled_for,
+        "priority": stored_priority,
+        "org_id": metadata.get("org_id", ""),
+        "search_options": search_options,
+    }
+    if (
+        platform not in {"rss", "bing"}
+        or "source_type" in search_options
+        or "url" in search_options
+    ):
+        request_kwargs["source"] = platform
+        request_kwargs["source_type"] = search_options.get("source_type", "rss")
+        request_kwargs["source_url"] = search_options.get("url")
+
+    request = await create_scheduled_rss_request(**request_kwargs)
 
 
 

@@ -18,9 +18,12 @@ async def create_scheduled_rss_request(
     priority: str,
     org_id: str = "",
     search_options: dict[str, Any] | None = None,
+    source: str = "bing",
+    source_type: str = "rss",
+    source_url: str | None = None,
 ) -> dict[str, Any]:
     """
-    Create an idempotent RSS request for one scheduled occurrence.
+    Create an idempotent connector request for one scheduled occurrence.
 
     The request is stored in MongoDB. The existing RequestWorker
     will later publish it to the connector's Redis stream.
@@ -41,21 +44,32 @@ async def create_scheduled_rss_request(
     )
 
     now = datetime.now(timezone.utc)
-    rss_url = build_bing_rss_url(term)
+    options = search_options or {}
+    resolved_source = source.strip() if source and source.strip() else "bing"
+    resolved_source_type = (
+        options.get("source_type")
+        or (source_type.strip() if source_type and source_type.strip() else "rss")
+    )
+    resolved_url = source_url or options.get("url") or build_bing_rss_url(term)
+
+    metadata: dict[str, Any] = {
+        "query": term,
+        "topic": None,
+        "unit_id": unit_id,
+        "org_id": org_id,
+        "search_options": options,
+        "scheduled_for": scheduled_timestamp,
+    }
+    for passthrough_key in ("limit", "from_date", "to_date"):
+        if passthrough_key in options:
+            metadata[passthrough_key] = options[passthrough_key]
 
     request_doc = {
         "request_id": request_id,
-        "source": "bing",
-        "source_type": "rss",
-        "url": rss_url,
-        "metadata": {
-            "query": term,
-            "topic": None,
-            "unit_id": unit_id,
-            "org_id": org_id,
-            "search_options": search_options or {},
-            "scheduled_for": scheduled_timestamp,
-        },
+        "source": resolved_source,
+        "source_type": resolved_source_type,
+        "url": resolved_url,
+        "metadata": metadata,
         "status": "pending",
         "priority": priority.upper(),
         "created_at": now,
