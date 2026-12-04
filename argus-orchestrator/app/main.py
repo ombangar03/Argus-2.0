@@ -7,13 +7,13 @@ from app.core.logging import setup_logging
 from app.workers.request_worker import RequestWorker
 from app.workers.result_worker import ResultWorker
 
-from app.workers.scheduler_worker import SchedulerWorker
+# from app.workers.scheduler_worker import SchedulerWorker
 
 setup_logging()
 
 request_worker = RequestWorker(poll_interval=2.0)
 result_worker = ResultWorker(block_ms=2000, batch_size=10)
-scheduler_worker = SchedulerWorker()
+# scheduler_worker = SchedulerWorker()
 
 background_tasks = []
 
@@ -28,7 +28,7 @@ async def lifespan(app: FastAPI):
     background_tasks = [
         asyncio.create_task(request_worker.start(), name="request-worker"),
         asyncio.create_task(result_worker.start(), name="result-worker"),
-        asyncio.create_task(scheduler_worker.run(), name="scheduler-worker"),
+        # asyncio.create_task(scheduler_worker.run(), name="scheduler-worker"),
     ]
 
     try:
@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI):
         # Signal each worker to stop.
         request_worker.stop()
         result_worker.stop()
-        await scheduler_worker.stop()
+        # await scheduler_worker.stop()
 
         # Wait for the workers to finish their shutdown.
         await asyncio.gather(*background_tasks, return_exceptions=True)
