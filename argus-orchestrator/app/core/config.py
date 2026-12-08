@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     result_claim_idle_ms: int = 30000
     result_recovery_interval: int = 10
 
-    dispatch_tick_seconds: int = 5
+    # dispatch_tick_seconds: int = 5
 
     model_config = SettingsConfigDict(
         env_file = BASE_DIR / ".env",

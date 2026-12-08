@@ -47,4 +47,4 @@ async def check_mongodb():
 
         return False
 
-scheduled_units = database["scheduled_units"]
+# scheduled_units = database["scheduled_units"]
