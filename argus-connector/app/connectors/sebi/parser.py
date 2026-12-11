@@ -128,14 +128,6 @@ def extract_pdf_url_and_metadata(detail_html: str, detail_page_url: str) -> Dict
     3. Direct <a href="...pdf"> anchor links.
     4. Circular number, order number, or issuing department text.
 
-    Returns:
-        dict: {
-            "pdf_url": str | None,
-            "circular_number": str | None,
-            "order_number": str | None,
-            "department": str | None,
-            "detail_url": str,
-        }
     """
     result: Dict[str, Any] = {
         "pdf_url": None,

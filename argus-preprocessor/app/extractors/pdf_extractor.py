@@ -17,3 +17,4 @@
 
 names = ["Om", "Rahul", "Amit"]
 
+combine_names
