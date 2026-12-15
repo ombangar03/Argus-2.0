@@ -9,6 +9,7 @@ class PageText(BaseModel):
     text: str
     char_count: int
 
+
 class ExtractionOutput(BaseModel):
     """Represents the complete result of document extraction"""
 
