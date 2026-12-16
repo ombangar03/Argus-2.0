@@ -15,7 +15,7 @@ minio>=7.2.0
 httpx>=0.28.0
 
 # PDF Text Extraction
-pypdf>=5.0.0
+pypdf>=7.1.0
 
 # OCR & Image Processing (For Scanned PDFs / Images)
 pillow>=10.0.0
