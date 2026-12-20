@@ -8,6 +8,9 @@ redis_client = redis.Redis(
     db=settings.REDIS_DB,
     password=settings.REDIS_PASSWORD,
     decode_responses=True,
+    socket_timeout=15,
+    socket_connect_timeout=5,
+    health_check_interval=30,
 )
 
 

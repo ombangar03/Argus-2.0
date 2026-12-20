@@ -14,5 +14,6 @@ class Settings(BaseSettings):
 
     PREPROCESSOR_STREAM: str = "queue:preprocessor:documents"
     PREPROCESSOR_GROUP: str = "preprocessor-workers"
-
+    PREPROCESSOR_RESULT_STREAM: str = "preprocessor:documents:results"
+    
 settings = Settings()
