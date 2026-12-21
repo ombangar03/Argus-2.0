@@ -8,8 +8,8 @@ async def main():
         pending = await redis_client.xpending_range(
             name=settings.PREPROCESSOR_STREAM,
             groupname=settings.PREPROCESSOR_GROUP,
-            min="1797571813674-0",
-            max="1797571813674-0",
+            min="1797829637091-0",
+            max="1797829637091-0",
             count=1,
         )
 

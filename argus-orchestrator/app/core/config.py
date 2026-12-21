@@ -14,9 +14,16 @@ class Settings(BaseSettings):
     consumer_group: str = "orchestrator-results"
     consumer_name: str = "orchestrator-1"
 
+    document_result_stream: str = "preprocessor:documents:results"
+    document_consumer_group: str = "orchestrator-document-results"
+    document_consumer_name: str = "orchestrator-document-1"
+
     # Redis pending-result recovery
     result_claim_idle_ms: int = 30000
     result_recovery_interval: int = 10
+
+    document_result_claim_idle_ms: int = 30000
+    document_result_recovery_interval: int = 10
 
     # dispatch_tick_seconds: int = 5
 
